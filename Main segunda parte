@@ -2310,3 +2310,1916 @@ MainTab:CreateToggle({
     end
 })
 
+
+----Rewind Grabar etc
+local JRW_Players = game:GetService("Players")
+local JRW_RunService = game:GetService("RunService")
+local JRW_Input = game:GetService("UserInputService")
+
+local JRW_Player = JRW_Players.LocalPlayer
+
+
+local JRW_Enabled = false
+local JRW_BackHeld = false
+local JRW_ForwardHeld = false
+local JRW_Rewinding = false
+
+local JRW_BackKey = Enum.KeyCode.R
+local JRW_ForwardKey = Enum.KeyCode.T
+
+local JRW_Speed = 1
+local JRW_SampleRate = 1 / 30
+local JRW_MaxHistory = 3600
+
+local JRW_History = {}
+local JRW_Future = {}
+
+local JRW_Connection
+local JRW_RecordAccumulator = 0
+local JRW_PlayAccumulator = 0
+
+local JRW_Character
+local JRW_Humanoid
+local JRW_Root
+local JRW_Animate
+local JRW_Animator
+
+local JRW_AnimatePreviousState
+local JRW_LastAppliedCF
+local JRW_LastAnimationSnapshot
+
+local JRW_TrackCache = {}
+
+local JRW_MovementLocked = false
+local JRW_LockedHumanoid = nil
+local JRW_PreviousWalkSpeed = nil
+
+
+local JRW_MobileGui
+local JRW_MobileButton
+local JRW_MobileTouch
+local JRW_InputBeganConnection
+local JRW_InputEndedConnection
+local JRW_CharacterAddedConnection
+
+
+local function JRW_GetKey(Value, Current)
+    if typeof(Value) == "EnumItem" then
+        if Value.EnumType == Enum.KeyCode then
+            return Value
+        end
+    end
+
+    if type(Value) == "string" then
+        local KeyName = Value:match("KeyCode%.(.+)")
+            or Value
+
+        local Success, Result = pcall(function()
+            return Enum.KeyCode[KeyName]
+        end)
+
+        if Success and Result then
+            return Result
+        end
+    end
+
+    return Current
+end
+
+
+local function JRW_UpdateMovementLock()
+    local ShouldLock = JRW_Enabled
+        and (JRW_BackHeld or JRW_ForwardHeld)
+
+    if ShouldLock then
+        if JRW_LockedHumanoid and JRW_LockedHumanoid ~= JRW_Humanoid then
+            pcall(function()
+                if JRW_PreviousWalkSpeed ~= nil then
+                    JRW_LockedHumanoid.WalkSpeed = JRW_PreviousWalkSpeed
+                end
+            end)
+            JRW_LockedHumanoid = nil
+            JRW_PreviousWalkSpeed = nil
+            JRW_MovementLocked = false
+        end
+
+        if JRW_Humanoid and JRW_Humanoid.Health > 0 then
+            if not JRW_MovementLocked then
+                JRW_LockedHumanoid = JRW_Humanoid
+                JRW_PreviousWalkSpeed = JRW_Humanoid.WalkSpeed
+                JRW_MovementLocked = true
+            end
+
+            pcall(function()
+                JRW_Humanoid.WalkSpeed = 0
+            end)
+        end
+    elseif JRW_MovementLocked then
+        local HumanoidToRestore = JRW_LockedHumanoid
+        local PreviousWalkSpeed = JRW_PreviousWalkSpeed
+
+        JRW_MovementLocked = false
+        JRW_LockedHumanoid = nil
+        JRW_PreviousWalkSpeed = nil
+
+        if HumanoidToRestore and PreviousWalkSpeed ~= nil then
+            pcall(function()
+                if HumanoidToRestore.Parent then
+                    HumanoidToRestore.WalkSpeed = PreviousWalkSpeed
+                end
+            end)
+        end
+    end
+end
+
+
+local function JRW_SetCharacter(Character)
+    JRW_BackHeld = false
+    JRW_ForwardHeld = false
+    JRW_UpdateMovementLock()
+
+    JRW_Character = Character
+
+    JRW_Humanoid = Character:WaitForChild("Humanoid", 10)
+    JRW_Root = Character:WaitForChild("HumanoidRootPart", 10)
+
+    JRW_Animate = Character:FindFirstChild("Animate")
+
+    JRW_Animator = JRW_Humanoid
+        and JRW_Humanoid:FindFirstChildOfClass("Animator")
+
+    JRW_AnimatePreviousState = nil
+    JRW_LastAppliedCF = nil
+    JRW_LastAnimationSnapshot = nil
+
+    table.clear(JRW_History)
+    table.clear(JRW_Future)
+    table.clear(JRW_TrackCache)
+
+    JRW_BackHeld = false
+    JRW_ForwardHeld = false
+    JRW_Rewinding = false
+
+    JRW_RecordAccumulator = 0
+    JRW_PlayAccumulator = 0
+end
+
+
+local function JRW_GetAnimations()
+    local Animations = {}
+
+    if not JRW_Humanoid then
+        return Animations
+    end
+
+    for _, Track in ipairs(
+        JRW_Humanoid:GetPlayingAnimationTracks()
+    ) do
+        pcall(function()
+            if Track.IsPlaying and Track.WeightCurrent > 0.001 then
+
+                local Animation = Track.Animation
+
+                table.insert(Animations, {
+                    track = Track,
+                    animation = Animation,
+
+                    animationId = Animation
+                        and Animation.AnimationId or "",
+
+                    pos = Track.TimePosition,
+                    weight = Track.WeightCurrent,
+                    targetWeight = Track.WeightTarget,
+                    speed = Track.Speed,
+
+                    looped = Track.Looped,
+                    priority = Track.Priority
+                })
+
+                if Animation then
+                    JRW_TrackCache[Animation] = Track
+                end
+            end
+        end)
+    end
+
+    return Animations
+end
+
+
+local function JRW_GetValidTrack(Data)
+    local Track = Data.track
+
+    if Track then
+        local Success = pcall(function()
+            local Test = Track.Length
+        end)
+
+        if Success then
+            return Track
+        end
+    end
+
+    local Animation = Data.animation
+
+    if not Animation or not JRW_Animator then
+        return nil
+    end
+
+    local Cached = JRW_TrackCache[Animation]
+
+    if Cached then
+        local Success = pcall(function()
+            local Test = Cached.Length
+        end)
+
+        if Success then
+            Data.track = Cached
+            return Cached
+        end
+    end
+
+    local Success, NewTrack = pcall(function()
+        return JRW_Animator:LoadAnimation(Animation)
+    end)
+
+    if Success and NewTrack then
+        Data.track = NewTrack
+        JRW_TrackCache[Animation] = NewTrack
+
+        return NewTrack
+    end
+
+    return nil
+end
+
+
+local function JRW_ApplyAnimations(Animations)
+    if not JRW_Humanoid then
+        return
+    end
+
+    local ActiveTracks = {}
+
+    -- Identificar los tracks del snapshot
+    for _, Data in ipairs(Animations) do
+        local Track = JRW_GetValidTrack(Data)
+
+        if Track then
+            ActiveTracks[Track] = true
+        end
+    end
+
+    -- Detener 
+
+    for _, Track in ipairs(
+        JRW_Humanoid:GetPlayingAnimationTracks()
+    ) do
+        if not ActiveTracks[Track] then
+            pcall(function()
+                Track:Stop(0)
+            end)
+        end
+    end
+
+    for _, Data in ipairs(Animations) do
+        local Track = JRW_GetValidTrack(Data)
+
+        if Track then
+            pcall(function()
+                Track.Priority = Data.priority
+                Track.Looped = Data.looped
+
+                if not Track.IsPlaying then
+                    Track:Play(0, Data.weight, 0)
+                end
+
+                -- Congelar antes de cambiar el tiempo
+                Track:AdjustSpeed(0)
+
+                Track.TimePosition = Data.pos
+
+                Track:AdjustWeight(
+                    Data.weight,
+                    0
+                )
+            end)
+        end
+    end
+end
+
+local function JRW_DisableAnimate()
+    if not JRW_Animate or not JRW_Animate.Parent then
+        return
+    end
+
+    if JRW_AnimatePreviousState == nil then
+        JRW_AnimatePreviousState = JRW_Animate.Disabled
+    end
+
+    JRW_Animate.Disabled = true
+end
+
+local function JRW_RestoreAnimate()
+    if JRW_Animate and JRW_Animate.Parent then
+        if JRW_AnimatePreviousState ~= nil then
+            JRW_Animate.Disabled = JRW_AnimatePreviousState
+        end
+    end
+
+    JRW_AnimatePreviousState = nil
+end
+
+
+local function JRW_ResumeAnimations()
+    if not JRW_Humanoid or not JRW_Humanoid.Parent then
+        JRW_RestoreAnimate()
+        return
+    end
+
+    local SavedTracks = {}
+
+    if JRW_LastAnimationSnapshot then
+        for _, Data in ipairs(JRW_LastAnimationSnapshot) do
+            local Track = JRW_GetValidTrack(Data)
+
+            if Track then
+                SavedTracks[Track] = Data
+            end
+        end
+    end
+
+    -- Eliminar tracks que no pertenecen
+    -- al estado restaurado
+    for _, Track in ipairs(
+        JRW_Humanoid:GetPlayingAnimationTracks()
+    ) do
+        local Data = SavedTracks[Track]
+
+        if not Data then
+            pcall(function()
+                Track:Stop(0)
+            end)
+        else
+            pcall(function()
+                Track:AdjustWeight(
+                    Data.weight,
+                    0
+                )
+
+                Track:AdjustSpeed(
+                    Data.speed
+                )
+            end)
+        end
+    end
+
+    for Track, Data in pairs(SavedTracks) do
+        pcall(function()
+            if not Track.IsPlaying then
+                Track:Play(
+                    0,
+                    Data.weight,
+                    Data.speed
+                )
+
+                Track.TimePosition = Data.pos
+            else
+                Track:AdjustSpeed(Data.speed)
+            end
+        end)
+    end
+
+    JRW_RestoreAnimate()
+
+    JRW_LastAnimationSnapshot = nil
+end
+
+local function JRW_CreateSnapshot()
+    return {
+        cf = JRW_Root.CFrame,
+        anims = JRW_GetAnimations()
+    }
+end
+
+local function JRW_ApplySnapshot(Snapshot)
+    if not Snapshot or not JRW_Root then
+        return
+    end
+
+    pcall(function()
+        JRW_Root.CFrame = Snapshot.cf
+
+        JRW_Root.AssemblyLinearVelocity = Vector3.zero
+        JRW_Root.AssemblyAngularVelocity = Vector3.zero
+    end)
+
+    JRW_LastAnimationSnapshot = Snapshot.anims
+
+    JRW_ApplyAnimations(Snapshot.anims)
+
+    JRW_LastAppliedCF = Snapshot.cf
+end
+
+local function JRW_BeginRewind()
+    if JRW_Rewinding then
+        return
+    end
+
+    JRW_Rewinding = true
+
+    JRW_DisableAnimate()
+end
+
+local function JRW_EndRewind()
+    if not JRW_Rewinding then
+        return
+    end
+
+    JRW_Rewinding = false
+
+    JRW_ResumeAnimations()
+end
+
+
+local function JRW_BackwardStep()
+    if #JRW_History < 2 then
+        return false
+    end
+
+    local Current = table.remove(JRW_History)
+
+    table.insert(JRW_Future, Current)
+
+    local Previous = JRW_History[#JRW_History]
+
+    if Previous then
+        JRW_ApplySnapshot(Previous)
+        return true
+    end
+
+    return false
+end
+
+
+local function JRW_ForwardStep()
+    if #JRW_Future == 0 then
+        return false
+    end
+
+    local Next = table.remove(JRW_Future)
+
+    table.insert(JRW_History, Next)
+
+    JRW_ApplySnapshot(Next)
+
+    return true
+end
+
+local function JRW_RecordStep()
+    if not JRW_Root or not JRW_Root.Parent then
+        return
+    end
+
+    -- Crear una nueva rama temporal si el jugador
+    -- se mueve después de retroceder
+    if #JRW_Future > 0 and JRW_LastAppliedCF then
+        local Distance = (
+            JRW_Root.Position -
+            JRW_LastAppliedCF.Position
+        ).Magnitude
+
+        local DirectionDifference =
+            JRW_Root.CFrame.LookVector:Dot(
+                JRW_LastAppliedCF.LookVector
+            )
+
+        if Distance > 1.5 or DirectionDifference < 0.95 then
+            table.clear(JRW_Future)
+            JRW_LastAppliedCF = nil
+        end
+    end
+
+    if #JRW_Future > 0 then
+        return
+    end
+
+    table.insert(
+        JRW_History,
+        JRW_CreateSnapshot()
+    )
+
+    if #JRW_History > JRW_MaxHistory then
+        table.remove(JRW_History, 1)
+    end
+end
+
+local function JRW_CreateMobileButton()
+    if not JRW_Input.TouchEnabled or JRW_MobileGui then
+        return
+    end
+
+    local PlayerGui = JRW_Player:FindFirstChildOfClass("PlayerGui")
+        or JRW_Player:WaitForChild("PlayerGui", 5)
+    if not PlayerGui then return end
+
+    JRW_MobileGui = Instance.new("ScreenGui")
+    JRW_MobileGui.Name = "JmodsRewindMobile"
+    JRW_MobileGui.ResetOnSpawn = false
+    JRW_MobileGui.IgnoreGuiInset = true
+    JRW_MobileGui.DisplayOrder = 100
+    JRW_MobileGui.Enabled = true
+    JRW_MobileGui.Parent = PlayerGui
+
+    JRW_MobileButton = Instance.new("TextButton")
+    JRW_MobileButton.Name = "RewindButton"
+    JRW_MobileButton.Size = UDim2.fromOffset(115, 48)
+    JRW_MobileButton.Position = UDim2.new(1, -140, 1, -185)
+    JRW_MobileButton.BackgroundColor3 = Color3.fromRGB(30, 30, 38)
+    JRW_MobileButton.BackgroundTransparency = 0.1
+    JRW_MobileButton.Text = "⏪ REWIND"
+    JRW_MobileButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    JRW_MobileButton.TextSize = 14
+    JRW_MobileButton.Font = Enum.Font.GothamBold
+    JRW_MobileButton.AutoButtonColor = true
+    JRW_MobileButton.Parent = JRW_MobileGui
+
+    local Corner = Instance.new("UICorner")
+    Corner.CornerRadius = UDim.new(0, 12)
+    Corner.Parent = JRW_MobileButton
+
+    local Stroke = Instance.new("UIStroke")
+    Stroke.Color = Color3.fromRGB(90, 90, 110)
+    Stroke.Transparency = 0.25
+    Stroke.Thickness = 1
+    Stroke.Parent = JRW_MobileButton
+
+    JRW_MobileButton.InputBegan:Connect(function(Input)
+        if not JRW_Enabled then return end
+        if Input.UserInputType == Enum.UserInputType.Touch
+            or Input.UserInputType == Enum.UserInputType.MouseButton1 then
+            JRW_MobileTouch = Input
+            JRW_BackHeld = true
+            JRW_UpdateMovementLock()
+        end
+    end)
+
+    JRW_MobileButton.InputEnded:Connect(function(Input)
+        if Input == JRW_MobileTouch then
+            JRW_BackHeld = false
+            JRW_MobileTouch = nil
+            JRW_UpdateMovementLock()
+        end
+    end)
+end
+
+local function JRW_DestroyMobileButton()
+    JRW_BackHeld = false
+    JRW_MobileTouch = nil
+    if JRW_MobileGui then
+        JRW_MobileGui:Destroy()
+    end
+    JRW_MobileGui = nil
+    JRW_MobileButton = nil
+end
+
+local function JRW_ConnectInputs()
+    if not JRW_InputBeganConnection then
+        JRW_InputBeganConnection = JRW_Input.InputBegan:Connect(function(Input, Processed)
+            if not JRW_Enabled or Processed then return end
+            if Input.UserInputType == Enum.UserInputType.Keyboard then
+                if Input.KeyCode == JRW_BackKey then
+                    JRW_BackHeld = true
+                    JRW_UpdateMovementLock()
+                elseif Input.KeyCode == JRW_ForwardKey then
+                    JRW_ForwardHeld = true
+                    JRW_UpdateMovementLock()
+                end
+            end
+        end)
+    end
+
+    if not JRW_InputEndedConnection then
+        JRW_InputEndedConnection = JRW_Input.InputEnded:Connect(function(Input)
+            if Input.KeyCode == JRW_BackKey then
+                JRW_BackHeld = false
+            elseif Input.KeyCode == JRW_ForwardKey then
+                JRW_ForwardHeld = false
+            end
+            if JRW_MobileTouch and Input == JRW_MobileTouch then
+                JRW_BackHeld = false
+                JRW_MobileTouch = nil
+            end
+            JRW_UpdateMovementLock()
+        end)
+    end
+end
+
+local function JRW_DisconnectInputs()
+    if JRW_InputBeganConnection then
+        JRW_InputBeganConnection:Disconnect()
+        JRW_InputBeganConnection = nil
+    end
+    if JRW_InputEndedConnection then
+        JRW_InputEndedConnection:Disconnect()
+        JRW_InputEndedConnection = nil
+    end
+end
+
+
+local function JRW_Start()
+    if JRW_Enabled then
+        return
+    end
+
+    JRW_Enabled = true
+    JRW_BackHeld = false
+    JRW_ForwardHeld = false
+    JRW_MobileTouch = nil
+
+    JRW_ConnectInputs()
+    JRW_CreateMobileButton()
+
+    if not JRW_CharacterAddedConnection then
+        JRW_CharacterAddedConnection = JRW_Player.CharacterAdded:Connect(function(Character)
+            JRW_EndRewind()
+            JRW_BackHeld = false
+            JRW_ForwardHeld = false
+            JRW_MobileTouch = nil
+            JRW_UpdateMovementLock()
+
+            table.clear(JRW_History)
+            table.clear(JRW_Future)
+            table.clear(JRW_TrackCache)
+
+            JRW_Character = nil
+            JRW_Humanoid = nil
+            JRW_Root = nil
+            JRW_Animate = nil
+            JRW_Animator = nil
+
+            task.wait(0.5)
+            if JRW_Enabled and JRW_Player.Character == Character then
+                JRW_SetCharacter(Character)
+            end
+        end)
+    end
+
+    JRW_RecordAccumulator = 0
+    JRW_PlayAccumulator = 0
+
+    if JRW_Player.Character then
+        JRW_SetCharacter(JRW_Player.Character)
+    end
+
+    JRW_Connection = JRW_RunService.Heartbeat:Connect(function(DeltaTime)
+        if not JRW_Enabled then
+            return
+        end
+
+        local Character = JRW_Player.Character
+
+        if not Character then
+            return
+        end
+
+        if Character ~= JRW_Character then
+            JRW_SetCharacter(Character)
+            return
+        end
+
+        if not JRW_Root
+            or not JRW_Root.Parent
+            or not JRW_Humanoid
+            or JRW_Humanoid.Health <= 0 then
+
+            JRW_EndRewind()
+
+            table.clear(JRW_History)
+            table.clear(JRW_Future)
+
+            return
+        end
+
+        JRW_UpdateMovementLock()
+
+        local Direction = 0
+
+        if JRW_BackHeld and not JRW_ForwardHeld then
+            Direction = -1
+
+        elseif JRW_ForwardHeld and not JRW_BackHeld then
+            Direction = 1
+        end
+
+        if Direction ~= 0 then
+            JRW_BeginRewind()
+
+            JRW_PlayAccumulator +=
+                DeltaTime * JRW_Speed
+
+            local Steps = math.floor(
+                JRW_PlayAccumulator / JRW_SampleRate
+            )
+
+            if Steps > 0 then
+                JRW_PlayAccumulator -=
+                    Steps * JRW_SampleRate
+
+                Steps = math.min(Steps, 30)
+
+                for _ = 1, Steps do
+                    local Success
+
+                    if Direction == -1 then
+                        Success = JRW_BackwardStep()
+                    else
+                        Success = JRW_ForwardStep()
+                    end
+
+                    if not Success then
+                        break
+                    end
+                end
+            end
+
+        else
+            if JRW_Rewinding then
+                JRW_EndRewind()
+            end
+
+            JRW_PlayAccumulator = 0
+
+            JRW_RecordAccumulator += DeltaTime
+
+            if JRW_RecordAccumulator >= JRW_SampleRate then
+                JRW_RecordAccumulator %= JRW_SampleRate
+
+                JRW_RecordStep()
+            end
+        end
+    end)
+end
+
+local function JRW_Stop()
+    JRW_Enabled = false
+    JRW_BackHeld = false
+    JRW_ForwardHeld = false
+    JRW_MobileTouch = nil
+    JRW_UpdateMovementLock()
+
+    JRW_EndRewind()
+
+    if JRW_Connection then
+        JRW_Connection:Disconnect()
+        JRW_Connection = nil
+    end
+
+    JRW_DisconnectInputs()
+    JRW_DestroyMobileButton()
+
+    if JRW_CharacterAddedConnection then
+        JRW_CharacterAddedConnection:Disconnect()
+        JRW_CharacterAddedConnection = nil
+    end
+
+    table.clear(JRW_History)
+    table.clear(JRW_Future)
+    table.clear(JRW_TrackCache)
+
+    JRW_LastAppliedCF = nil
+    JRW_LastAnimationSnapshot = nil
+    JRW_RecordAccumulator = 0
+    JRW_PlayAccumulator = 0
+end
+
+MainTab:CreateToggle({
+    Name = "Rewind",
+    CurrentValue = false,
+    Flag = "JmodsRewind",
+
+    Callback = function(Value)
+        if Value then
+            JRW_Start()
+        else
+            JRW_Stop()
+        end
+
+    end
+})
+
+
+MainTab:CreateKeybind({
+    Name = "Rewind hacia atrás",
+    CurrentKeybind = "R",
+    HoldToInteract = true,
+    Flag = "JmodsRewindBackwardKey",
+
+    Callback = function(Value)
+        if typeof(Value) == "boolean" then
+            JRW_BackHeld = JRW_Enabled and Value
+            JRW_UpdateMovementLock()
+        else
+            JRW_BackKey = JRW_GetKey(
+                Value,
+                JRW_BackKey
+            )
+        end
+    end
+})
+
+
+MainTab:CreateKeybind({
+    Name = "Rewind hacia delante",
+    CurrentKeybind = "T",
+    HoldToInteract = true,
+    Flag = "JmodsRewindForwardKey",
+
+    Callback = function(Value)
+        if typeof(Value) == "boolean" then
+            JRW_ForwardHeld = JRW_Enabled and Value
+            JRW_UpdateMovementLock()
+        else
+            JRW_ForwardKey = JRW_GetKey(
+                Value,
+                JRW_ForwardKey
+            )
+        end
+    end
+})
+
+
+MainTab:CreateSlider({
+    Name = "Velocidad Rewind",
+    Range = {1, 10},
+    Increment = 1,
+    Suffix = "x",
+    CurrentValue = 1,
+    Flag = "JmodsRewindSpeed",
+
+    Callback = function(Value)
+        JRW_Speed = math.clamp(Value, 1, 10)
+    end
+})
+
+----Aca  wea de caminar en las paredes
+
+
+
+
+local JSW_Players = game:GetService("Players")
+local JSW_RunService = game:GetService("RunService")
+local JSW_Input = game:GetService("UserInputService")
+local JSW_Workspace = game:GetService("Workspace")
+
+local JSW_Player = JSW_Players.LocalPlayer
+
+local JSW_Enabled = false
+local JSW_Cleanup = nil
+local JSW_CharacterAddedConnection = nil
+local JSW_StartToken = 0
+
+local JSW_BIND = "JmodsSurfaceWalkerCamera"
+
+local function JSW_Start()
+
+    if not JSW_Enabled then return false end
+
+    if JSW_Cleanup then
+        JSW_Cleanup()
+        JSW_Cleanup = nil
+    end
+
+    local Character = JSW_Player.Character
+    if not Character then return false end
+
+    local Humanoid = Character:FindFirstChildOfClass("Humanoid")
+    local Root = Character:FindFirstChild("HumanoidRootPart")
+    local Camera = JSW_Workspace.CurrentCamera
+
+    if not Humanoid or not Root or not Camera or Humanoid.Health <= 0 then
+        return false
+    end
+
+    local Params = RaycastParams.new()
+    Params.FilterType = Enum.RaycastFilterType.Exclude
+    Params.FilterDescendantsInstances = {Character}
+
+    local function Cast(Origin, Direction)
+        return JSW_Workspace:Raycast(
+            Origin,
+            Direction,
+            Params
+        )
+    end
+
+    local function Flat(Vector, Normal)
+        local Result = Vector - Normal * Vector:Dot(Normal)
+
+        if Result.Magnitude > 0.001 then
+            return Result.Unit
+        end
+
+        return nil
+    end
+
+    local function Turn(Vector, From, To)
+        local Axis = From:Cross(To)
+        local Sin = Axis.Magnitude
+
+        if Sin < 0.00001 then
+            return Vector
+        end
+
+        return CFrame.fromAxisAngle(
+            Axis.Unit,
+            math.atan2(Sin, From:Dot(To))
+        ):VectorToWorldSpace(Vector)
+    end
+
+    local Controls
+
+    pcall(function()
+        local PlayerScripts =
+            JSW_Player:WaitForChild("PlayerScripts", 3)
+
+        local PlayerModule = require(
+            PlayerScripts:WaitForChild("PlayerModule", 3)
+        )
+
+        Controls = PlayerModule:GetControls()
+    end)
+
+    local function GetInput()
+
+        if Controls then
+            local Success, Move = pcall(function()
+                return Controls:GetMoveVector()
+            end)
+
+            if Success and Move and Move.Magnitude > 0.05 then
+                return -Move.Z, Move.X
+            end
+        end
+
+        if JSW_Input:GetFocusedTextBox() then
+            return 0, 0
+        end
+
+        local function Down(Key)
+            return JSW_Input:IsKeyDown(Key) and 1 or 0
+        end
+
+        return
+            Down(Enum.KeyCode.W) - Down(Enum.KeyCode.S),
+            Down(Enum.KeyCode.D) - Down(Enum.KeyCode.A)
+    end
+
+    local Hover =
+        Humanoid.RigType == Enum.HumanoidRigType.R15
+        and (Humanoid.HipHeight + Root.Size.Y / 2)
+        or 3
+
+    local State = {
+        On = false,
+
+        Up = Vector3.yAxis,
+        Goal = Vector3.yAxis,
+
+        CamUp = Vector3.yAxis,
+        CamLook = Vector3.zAxis,
+
+        Pitch = 0,
+        Zoom = 14,
+
+        Facing = Vector3.zAxis,
+        LastMove = Vector3.zAxis,
+
+        Air = 0,
+        Lock = 0,
+        FlatFor = 0,
+
+        Drag = false
+    }
+
+    local WalkTrack
+    local RunTrack
+    local IdleTrack
+
+    local AnimateScript = Character:FindFirstChild("Animate")
+    local AnimateWasDisabled = nil
+
+    local AnimationWeights = {
+        Walk = 0,
+        Run = 0,
+        Idle = 0
+    }
+
+    local AnimationSpeeds = {
+        Walk = 1,
+        Run = 1,
+        Idle = 1
+    }
+
+    local AnimationTargets = {
+        Walk = -1,
+        Run = -1,
+        Idle = -1
+    }
+
+    local AnimationFade = 0.28
+    local AnimationSpeedSmooth = 8
+    local AnimationTransitionSpeed = 8
+
+    local function GetAnimation(FolderName)
+
+        if not AnimateScript then
+            return nil
+        end
+
+        local Folder = AnimateScript:FindFirstChild(FolderName)
+
+        if not Folder then
+            return nil
+        end
+
+        return Folder:FindFirstChildWhichIsA(
+            "Animation",
+            true
+        )
+    end
+
+    local function LoadTrack(FolderName, Priority)
+
+        local Animation = GetAnimation(FolderName)
+
+        if not Animation then
+            return nil
+        end
+
+        local Animator =
+            Humanoid:FindFirstChildOfClass("Animator")
+
+        if not Animator then
+            Animator = Instance.new("Animator")
+            Animator.Parent = Humanoid
+        end
+
+        local Success, Track = pcall(function()
+            return Animator:LoadAnimation(Animation)
+        end)
+
+        if Success and Track then
+            Track.Priority = Priority
+            Track.Looped = true
+
+            return Track
+        end
+
+        return nil
+    end
+
+    local function StopWalkAnimation()
+
+        local Tracks = {
+            WalkTrack,
+            RunTrack,
+            IdleTrack
+        }
+
+        for _, Track in ipairs(Tracks) do
+            if Track then
+                pcall(function()
+                    Track:Stop(0.2)
+                    Track:Destroy()
+                end)
+            end
+        end
+
+        WalkTrack = nil
+        RunTrack = nil
+        IdleTrack = nil
+
+        -- Restaurar Animate original
+        if AnimateScript and AnimateScript.Parent then
+            if AnimateWasDisabled ~= nil then
+                AnimateScript.Disabled = AnimateWasDisabled
+            end
+        end
+
+        AnimateWasDisabled = nil
+    end
+
+    local function LoadSurfaceAnimations()
+
+        if not AnimateScript then
+            return
+        end
+
+        -- Guardar estado original
+        AnimateWasDisabled = AnimateScript.Disabled
+
+        -- Evitar conflictos con las animaciones originales
+        AnimateScript.Disabled = true
+
+        local Animator =
+            Humanoid:FindFirstChildOfClass("Animator")
+
+        if not Animator then
+            Animator = Instance.new("Animator")
+            Animator.Parent = Humanoid
+        end
+
+        -- Detener animaciones de locomoción anteriores
+        for _, Track in ipairs(
+            Humanoid:GetPlayingAnimationTracks()
+        ) do
+            if Track.Priority == Enum.AnimationPriority.Movement
+                or Track.Priority == Enum.AnimationPriority.Idle then
+
+                pcall(function()
+                    Track:Stop(0.15)
+                end)
+            end
+        end
+
+        WalkTrack = LoadTrack(
+            "walk",
+            Enum.AnimationPriority.Movement
+        )
+
+        RunTrack = LoadTrack(
+            "run",
+            Enum.AnimationPriority.Movement
+        )
+
+        IdleTrack = LoadTrack(
+            "idle",
+            Enum.AnimationPriority.Idle
+        )
+
+        AnimationWeights.Walk = 0
+        AnimationWeights.Run = 0
+        AnimationWeights.Idle = 0
+
+        AnimationTargets.Walk = -1
+        AnimationTargets.Run = -1
+        AnimationTargets.Idle = -1
+
+        AnimationSpeeds.Walk = 1
+        AnimationSpeeds.Run = 1
+        AnimationSpeeds.Idle = 1
+    end
+
+    local function UpdateTrack(
+        Track,
+        Name,
+        TargetWeight,
+        TargetSpeed,
+        DeltaTime
+    )
+
+        if not Track then
+            return
+        end
+
+        if not Track.IsPlaying then
+            pcall(function()
+                Track:Play(
+                    AnimationFade,
+                    0,
+                    TargetSpeed
+                )
+            end)
+        end
+
+        -- Solo iniciar una transición cuando cambia el objetivo
+        if AnimationTargets[Name] ~= TargetWeight then
+
+            AnimationTargets[Name] = TargetWeight
+
+            pcall(function()
+                Track:AdjustWeight(
+                    TargetWeight,
+                    AnimationFade
+                )
+            end)
+        end
+
+        -- Suavizar velocidad
+        local CurrentSpeed = AnimationSpeeds[Name] or 1
+
+        local Alpha = 1 - math.exp(
+            -DeltaTime * AnimationSpeedSmooth
+        )
+
+        CurrentSpeed = CurrentSpeed
+            + (TargetSpeed - CurrentSpeed) * Alpha
+
+        AnimationSpeeds[Name] = CurrentSpeed
+
+        pcall(function()
+            Track:AdjustSpeed(CurrentSpeed)
+        end)
+
+        AnimationWeights[Name] = TargetWeight
+    end
+
+    local function UpdateSurfaceAnimations(
+        DeltaTime,
+        Move,
+        Grounded
+    )
+
+        local Moving =
+            Move.Magnitude > 0.05 and Grounded
+
+        local Speed = Humanoid.WalkSpeed
+
+        -- Determinar animación objetivo
+        local UseRun = Speed > 16.5
+
+        local WalkTarget = 0
+        local RunTarget = 0
+        local IdleTarget = 0
+
+        if Moving then
+
+            if UseRun and RunTrack then
+                RunTarget = 1
+
+            elseif WalkTrack then
+                WalkTarget = 1
+
+            elseif RunTrack then
+                RunTarget = 1
+            end
+
+        elseif IdleTrack then
+            IdleTarget = 1
+        end
+
+        -- Velocidades objetivo
+        local WalkSpeedTarget = math.clamp(
+            Speed / 16,
+            0.5,
+            2.5
+        )
+
+        local RunSpeedTarget = math.clamp(
+            Speed / 16,
+            0.5,
+            2.5
+        )
+
+        UpdateTrack(
+            WalkTrack,
+            "Walk",
+            WalkTarget,
+            WalkSpeedTarget,
+            DeltaTime
+        )
+
+        UpdateTrack(
+            RunTrack,
+            "Run",
+            RunTarget,
+            RunSpeedTarget,
+            DeltaTime
+        )
+
+        UpdateTrack(
+            IdleTrack,
+            "Idle",
+            IdleTarget,
+            1,
+            DeltaTime
+        )
+    end
+
+    local Attachment
+    local Force
+
+    local Connections = {}
+
+    local OldCameraType = Camera.CameraType
+    local OldCameraSubject = Camera.CameraSubject
+    local OldMouseBehavior = JSW_Input.MouseBehavior
+    local OldPlatformStand = Humanoid.PlatformStand
+
+
+    local function Release()
+
+        if not State.On then
+            return
+        end
+
+        State.On = false
+
+        if Force then
+            Force:Destroy()
+            Force = nil
+        end
+
+        if Attachment then
+            Attachment:Destroy()
+            Attachment = nil
+        end
+
+        StopWalkAnimation()
+
+        JSW_Input.MouseBehavior = OldMouseBehavior
+
+        if Camera then
+            Camera.CameraType = OldCameraType
+            Camera.CameraSubject = OldCameraSubject
+        end
+
+        State.Drag = false
+
+        if Root and Root.Parent then
+
+            local Look = Flat(
+                Root.CFrame.LookVector,
+                Vector3.yAxis
+            ) or Flat(State.CamLook, Vector3.yAxis)
+                or Vector3.zAxis
+
+            Root.CFrame = CFrame.lookAt(
+                Root.Position,
+                Root.Position + Look
+            )
+
+            Root.AssemblyAngularVelocity = Vector3.zero
+        end
+
+        if Humanoid and Humanoid.Parent then
+
+            Humanoid.PlatformStand = OldPlatformStand
+
+            if not OldPlatformStand then
+                Humanoid:ChangeState(
+                    Enum.HumanoidStateType.Freefall
+                )
+            end
+        end
+    end
+
+
+    local function Engage(Normal)
+
+        if State.On then
+            return
+        end
+
+        State.On = true
+
+        State.Up = Vector3.yAxis
+        State.Goal = Normal
+        State.CamUp = Vector3.yAxis
+
+        State.CamLook =
+            Flat(
+                Camera.CFrame.LookVector,
+                Vector3.yAxis
+            ) or Vector3.zAxis
+
+        State.Pitch = math.clamp(
+            math.asin(math.clamp(
+                Camera.CFrame.LookVector.Y,
+                -1,
+                1
+            )),
+            math.rad(-80),
+            math.rad(70)
+        )
+
+        State.Zoom = math.clamp(
+            (
+                Camera.CFrame.Position -
+                Camera.Focus.Position
+            ).Magnitude,
+            4,
+            40
+        )
+
+        State.Facing =
+            Flat(
+                Root.CFrame.LookVector,
+                Vector3.yAxis
+            ) or Vector3.zAxis
+
+        State.Air = 0
+        State.Lock = 0
+        State.FlatFor = 0
+
+        Attachment = Instance.new("Attachment")
+        Attachment.Name = "JmodsWallWalk"
+        Attachment.Parent = Root
+
+        Force = Instance.new("VectorForce")
+        Force.Name = "JmodsWallGravity"
+        Force.Attachment0 = Attachment
+        Force.RelativeTo = Enum.ActuatorRelativeTo.World
+        Force.ApplyAtCenterOfMass = true
+        Force.Force = Vector3.zero
+        Force.Parent = Root
+
+        Camera.CameraType = Enum.CameraType.Scriptable
+        Humanoid.PlatformStand = true
+
+        LoadSurfaceAnimations()
+    end
+
+
+    Connections[#Connections + 1] =
+        JSW_Input.InputBegan:Connect(function(
+            Input,
+            Processed
+        )
+
+            if not State.On then
+                return
+            end
+
+            if Input.UserInputType ==
+                Enum.UserInputType.MouseButton2
+                and not Processed then
+
+                State.Drag = true
+
+                JSW_Input.MouseBehavior =
+                    Enum.MouseBehavior.LockCurrentPosition
+            end
+        end)
+
+    Connections[#Connections + 1] =
+        JSW_Input.InputEnded:Connect(function(Input)
+
+            if Input.UserInputType ==
+                Enum.UserInputType.MouseButton2
+                and State.Drag then
+
+                State.Drag = false
+                JSW_Input.MouseBehavior = OldMouseBehavior
+            end
+        end)
+
+    Connections[#Connections + 1] =
+        JSW_Input.InputChanged:Connect(function(
+            Input,
+            Processed
+        )
+
+            if Processed or not State.On then
+                return
+            end
+
+            if Input.UserInputType ==
+                Enum.UserInputType.MouseWheel then
+
+                State.Zoom = math.clamp(
+                    State.Zoom - Input.Position.Z * 2,
+                    4,
+                    40
+                )
+
+            elseif Input.UserInputType ==
+                Enum.UserInputType.Touch then
+
+                local Delta = Input.Delta
+
+                State.CamLook =
+                    CFrame.fromAxisAngle(
+                        State.CamUp,
+                        -Delta.X * 0.008
+                    ):VectorToWorldSpace(State.CamLook)
+
+                State.Pitch = math.clamp(
+                    State.Pitch - Delta.Y * 0.008,
+                    math.rad(-80),
+                    math.rad(70)
+                )
+            end
+        end)
+
+    Connections[#Connections + 1] =
+        JSW_RunService.Heartbeat:Connect(function(DeltaTime)
+
+            if not Root.Parent or Humanoid.Health <= 0 then
+                return
+            end
+
+            -- Detectar pared antes de activar
+            if not State.On then
+
+                local MoveDirection = Humanoid.MoveDirection
+
+                if MoveDirection.Magnitude < 0.1
+                    or Humanoid.Sit then
+
+                    return
+                end
+
+                local Wall = Cast(
+                    Root.Position -
+                        Vector3.yAxis * (Hover * 0.4),
+
+                    MoveDirection.Unit * 2.4
+                )
+
+                if Wall and math.abs(Wall.Normal.Y) < 0.55 then
+                    Engage(Wall.Normal)
+                end
+
+                return
+            end
+
+            Humanoid.PlatformStand = true
+
+            local Up = State.Up
+
+            local ForwardInput, SideInput = GetInput()
+
+            local Forward =
+                Flat(State.CamLook, Up) or State.Facing
+
+            local Move =
+                Forward * ForwardInput
+                + Forward:Cross(Up) * SideInput
+
+            if Move.Magnitude > 1 then
+                Move = Move.Unit
+            end
+
+            -- Detectar superficie debajo
+            local Ground = Cast(
+                Root.Position,
+                -Up * (Hover + 2.5)
+            )
+
+            local Grounded =
+                Ground ~= nil
+                and Ground.Distance <= Hover + 0.8
+
+            if Ground then
+
+                if Ground.Normal:Dot(Up) > 0.3 then
+                    State.Goal = Ground.Normal
+                end
+
+                State.Air = 0
+
+            else
+
+                State.Air += DeltaTime
+
+                -- Transición por esquinas
+                local Wrap = State.Air < 0.35
+                    and Cast(
+                        Root.Position -
+                            Up * (Hover + 1.2),
+
+                        -State.LastMove * 3
+                    )
+
+                if Wrap then
+                    State.Goal = Wrap.Normal
+
+                elseif State.Air > 0.6 then
+                    State.Goal = Vector3.yAxis
+                end
+            end
+
+            -- Detectar pared delante
+            if Move.Magnitude > 0.05 then
+
+                State.LastMove = Move.Unit
+
+                local Wall = Cast(
+                    Root.Position -
+                        Up * (Hover * 0.4),
+
+                    State.LastMove * 3
+                )
+
+                if Wall
+                    and Wall.Normal:Dot(Up) < 0.6
+                    and (Grounded or State.Air < 0.3) then
+
+                    State.Goal = Wall.Normal
+                end
+            end
+
+            Up = Up:Lerp(
+                State.Goal,
+                math.min(1, DeltaTime * 12)
+            )
+
+            Up = Up.Magnitude > 0.001
+                and Up.Unit
+                or Vector3.yAxis
+
+            State.Up = Up
+
+            -- Regresar al suelo
+            if Up.Y > 0.97 and State.Goal.Y > 0.97 then
+
+                State.FlatFor += DeltaTime
+
+                if State.FlatFor > 0.2 then
+                    Release()
+                    return
+                end
+
+            else
+                State.FlatFor = 0
+            end
+
+            -- Gravedad adaptada
+            Force.Force =
+                (Vector3.yAxis - Up)
+                * Root.AssemblyMass
+                * JSW_Workspace.Gravity
+
+            -- Adhesión y salto
+            local NormalVelocity =
+                Root.AssemblyLinearVelocity:Dot(Up)
+
+            State.Lock = math.max(
+                0,
+                State.Lock - DeltaTime
+            )
+
+            if Grounded and State.Lock <= 0 then
+
+                NormalVelocity = math.clamp(
+                    (Hover - Ground.Distance) * 15,
+                    -60,
+                    60
+                )
+
+                local Jumping = Humanoid.Jump
+
+                if not JSW_Input:GetFocusedTextBox() then
+                    Jumping = Jumping or
+                        JSW_Input:IsKeyDown(Enum.KeyCode.Space)
+                end
+
+                if Jumping then
+
+                    NormalVelocity =
+                        Humanoid.UseJumpPower
+                        and Humanoid.JumpPower
+                        or math.sqrt(
+                            2 * JSW_Workspace.Gravity
+                            * Humanoid.JumpHeight
+                        )
+
+                    State.Lock = 0.3
+                end
+            end
+
+            -- Aplicar velocidad
+            Root.AssemblyLinearVelocity =
+                Move * Humanoid.WalkSpeed
+                + Up * NormalVelocity
+
+            if Move.Magnitude > 0.05 then
+
+                local TargetFacing = Flat(Move, Up)
+
+                if TargetFacing then
+
+                    local CurrentFacing =
+                        Flat(State.Facing, Up)
+                        or TargetFacing
+
+                    local TurnSmoothness = 9
+
+                    local Alpha = 1 - math.exp(
+                        -DeltaTime * TurnSmoothness
+                    )
+
+                    local BlendedFacing =
+                        CurrentFacing:Lerp(
+                            TargetFacing,
+                            Alpha
+                        )
+
+                    if BlendedFacing.Magnitude > 0.001 then
+                        State.Facing = BlendedFacing.Unit
+                    else
+                        State.Facing = TargetFacing
+                    end
+                end
+            end
+
+            State.Facing =
+                Flat(State.Facing, Up) or Forward
+
+            Root.AssemblyAngularVelocity = Vector3.zero
+
+            Root.CFrame = CFrame.fromMatrix(
+                Root.Position,
+                State.Facing:Cross(Up),
+                Up
+            )
+
+            UpdateSurfaceAnimations(
+                DeltaTime,
+                Move,
+                Grounded
+            )
+        end)
+
+    JSW_RunService:BindToRenderStep(
+        JSW_BIND,
+        Enum.RenderPriority.Camera.Value + 1,
+
+        function(DeltaTime)
+
+            if not State.On or not Root.Parent then
+                return
+            end
+
+            local PreviousUp = State.CamUp
+
+            local CameraUp = PreviousUp:Lerp(
+                State.Up,
+                math.min(1, DeltaTime * 8)
+            )
+
+            CameraUp = CameraUp.Magnitude > 0.001
+                and CameraUp.Unit
+                or Vector3.yAxis
+
+            State.CamUp = CameraUp
+
+            State.CamLook =
+                Flat(
+                    Turn(
+                        State.CamLook,
+                        PreviousUp,
+                        CameraUp
+                    ),
+                    CameraUp
+                )
+                or Flat(State.Facing, CameraUp)
+                or State.CamLook
+
+            -- Cámara con botón derecho
+            if State.Drag then
+
+                local Delta = JSW_Input:GetMouseDelta()
+
+                State.CamLook =
+                    CFrame.fromAxisAngle(
+                        CameraUp,
+                        -Delta.X * 0.006
+                    ):VectorToWorldSpace(State.CamLook)
+
+                State.Pitch = math.clamp(
+                    State.Pitch - Delta.Y * 0.006,
+                    math.rad(-80),
+                    math.rad(70)
+                )
+            end
+
+            local View = CFrame.fromAxisAngle(
+                State.CamLook:Cross(CameraUp),
+                State.Pitch
+            ):VectorToWorldSpace(State.CamLook)
+
+            local Focus = Root.Position + CameraUp * 1.6
+
+            local Back = Cast(
+                Focus,
+                -View * State.Zoom
+            )
+
+            local Distance = Back
+                and math.max(1, Back.Distance - 0.6)
+                or State.Zoom
+
+            Camera.CFrame = CFrame.lookAt(
+                Focus - View * Distance,
+                Focus,
+                CameraUp
+            )
+        end
+    )
+
+
+    JSW_Cleanup = function()
+        -- Idempotente: puede llamarse por apagado, muerte o respawn.
+        local WasEngaged = State.On
+
+        if WasEngaged then
+            pcall(Release)
+
+            -- Respaldo por si alguna restauración dentro de Release falla.
+            pcall(function()
+                JSW_Input.MouseBehavior = OldMouseBehavior
+                if Camera then
+                    Camera.CameraType = OldCameraType
+                    Camera.CameraSubject = OldCameraSubject
+                end
+                if Humanoid and Humanoid.Parent then
+                    Humanoid.PlatformStand = OldPlatformStand
+                end
+            end)
+        end
+
+        -- Asegurar que no queden objetos de física o tracks huérfanos.
+        if Force then
+            pcall(function() Force:Destroy() end)
+            Force = nil
+        end
+        if Attachment then
+            pcall(function() Attachment:Destroy() end)
+            Attachment = nil
+        end
+        pcall(StopWalkAnimation)
+        State.On = false
+        State.Drag = false
+
+        pcall(function()
+            JSW_RunService:UnbindFromRenderStep(JSW_BIND)
+        end)
+
+        for _, Connection in ipairs(Connections) do
+            pcall(function()
+                Connection:Disconnect()
+            end)
+        end
+        table.clear(Connections)
+    end
+
+    return true
+end
+
+local function JSW_Stop()
+    JSW_StartToken += 1
+
+    if JSW_Cleanup then
+        local Cleanup = JSW_Cleanup
+        JSW_Cleanup = nil
+        pcall(Cleanup)
+    end
+end
+
+
+MainTab:CreateToggle({
+    Name = "Caminar en paredes",
+    CurrentValue = false,
+    Flag = "JmodsSurfaceWalker",
+
+    Callback = function(Value)
+        JSW_Enabled = Value
+
+        if Value then
+            JSW_StartToken += 1
+            local Token = JSW_StartToken
+
+            if not JSW_CharacterAddedConnection then
+                JSW_CharacterAddedConnection = JSW_Player.CharacterAdded:Connect(function(Character)
+                    if not JSW_Enabled then return end
+
+                    JSW_Stop()
+                    local RespawnToken = JSW_StartToken
+                    task.wait(1)
+
+                    if JSW_Enabled and JSW_StartToken == RespawnToken
+                        and JSW_Player.Character == Character then
+                        local Started = JSW_Start()
+                        if not Started then
+                            JSW_Enabled = false
+                            if JSW_CharacterAddedConnection then
+                                JSW_CharacterAddedConnection:Disconnect()
+                                JSW_CharacterAddedConnection = nil
+                            end
+                        end
+                    end
+                end)
+            end
+
+            local Started = JSW_Start()
+            if not Started and JSW_StartToken == Token then
+                JSW_Enabled = false
+                if JSW_CharacterAddedConnection then
+                    JSW_CharacterAddedConnection:Disconnect()
+                    JSW_CharacterAddedConnection = nil
+                end
+                warn("[Jmods] Surface Walker: character unavailable")
+            end
+        else
+            JSW_Stop()
+            if JSW_CharacterAddedConnection then
+                JSW_CharacterAddedConnection:Disconnect()
+                JSW_CharacterAddedConnection = nil
+            end
+        end
+    end
+})
+
